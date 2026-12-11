@@ -872,6 +872,128 @@ app.patch(
   }
 );
 
+// ---------- Vendor orders ----------
+
+app.get(
+  "/api/vendor/orders",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    const list = await orders
+      .find({ vendorId: req.user._id.toString() })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.json({ orders: list.map(withId) });
+  }
+);
+
+app.get(
+  "/api/vendor/overview",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    const vendorId = req.user._id.toString();
+
+    const items = await menuItems.find({ vendorId }).toArray();
+    const list = await orders.find({ vendorId }).toArray();
+    const accepted = list.filter((order) => order.status === "accepted");
+
+    res.json({
+      stats: {
+        totalItems: items.length,
+        activeItems: items.filter(
+          (item) => item.status === "approved" && item.isAvailable
+        ).length,
+        pendingItems: items.filter((item) => item.status === "pending").length,
+        pendingOrders: list.filter((order) => order.status === "pending").length,
+        acceptedOrders: accepted.length,
+        rejectedOrders: list.filter((order) => order.status === "rejected").length,
+        totalRevenue: accepted.reduce(
+          (sum, order) => sum + Number(order.totalPrice || 0),
+          0
+        ),
+      },
+      plan: req.user.subscriptionPlan || "free",
+      subscriptionExpiresAt: req.user.subscriptionExpiresAt || null,
+      recentOrders: list
+        .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+        .slice(0, 5)
+        .map(withId),
+    });
+  }
+);
+
+app.patch(
+  "/api/orders/:id/accept",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    const id = parseId(req.params.id);
+
+    if (!id) {
+      return res.status(400).json({ message: "Invalid order id" });
+    }
+
+    const order = await orders.findOne({
+      _id: id,
+      vendorId: req.user._id.toString(),
+    });
+
+    if (!order) {
+      return res.status(404).json({ message: "Order not found" });
+    }
+
+    if (order.status !== "pending") {
+      return res
+        .status(400)
+        .json({ message: "Only pending orders can be accepted" });
+    }
+
+    await orders.updateOne(
+      { _id: id },
+      { $set: { status: "accepted", updatedAt: new Date() } }
+    );
+
+    res.json({ message: `Order for ${order.customerName} accepted` });
+  }
+);
+
+app.patch(
+  "/api/orders/:id/reject",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    const id = parseId(req.params.id);
+
+    if (!id) {
+      return res.status(400).json({ message: "Invalid order id" });
+    }
+
+    const order = await orders.findOne({
+      _id: id,
+      vendorId: req.user._id.toString(),
+    });
+
+    if (!order) {
+      return res.status(404).json({ message: "Order not found" });
+    }
+
+    if (order.status !== "pending") {
+      return res
+        .status(400)
+        .json({ message: "Only pending orders can be rejected" });
+    }
+
+    await orders.updateOne(
+      { _id: id },
+      { $set: { status: "rejected", updatedAt: new Date() } }
+    );
+
+    res.json({ message: `Order for ${order.customerName} rejected` });
+  }
+);
+
 app.use((req, res) => {
   res.status(404).json({ message: "Route not found" });
 });
