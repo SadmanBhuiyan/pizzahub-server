@@ -566,6 +566,12 @@ app.patch(
         : [];
     }
 
+    // A rejected item goes back to the admin queue when the vendor edits it.
+    if (item.status === "rejected") {
+      updates.status = "pending";
+      updates.isFeatured = false;
+    }
+
     await menuItems.updateOne({ _id: id }, { $set: updates });
     const updated = await menuItems.findOne({ _id: id });
 
@@ -1346,7 +1352,23 @@ async function handleStripeEvent(event) {
       stripeSubscriptionId: subscriptionId,
     });
 
-    if (!user) return;
+    if (!user) {
+      const customerId =
+        typeof invoice.customer === "string"
+          ? invoice.customer
+          : invoice.customer?.id;
+      const fallbackUser = customerId
+        ? await users.findOne({ stripeCustomerId: customerId })
+        : null;
+      if (!fallbackUser) return;
+
+      await activatePremium(fallbackUser._id.toString(), {
+        stripeSubscriptionId: subscriptionId,
+        amount: Number(invoice.amount_paid || 0) / 100,
+        reference: `invoice:${invoice.id}`,
+      });
+      return;
+    }
 
     await activatePremium(user._id.toString(), {
       stripeSubscriptionId: subscriptionId,
@@ -1607,7 +1629,7 @@ const seedMenu = [
     vegetarian: true,
     rating: 4.6,
     ratingCount: 95,
-    premium: false,
+    premium: true,
   },
   {
     name: "Spicy Diavola",
@@ -1620,7 +1642,7 @@ const seedMenu = [
     vegetarian: false,
     rating: 4.7,
     ratingCount: 110,
-    premium: false,
+    premium: true,
   },
   {
     name: "Veggie Pesto",
@@ -1633,7 +1655,7 @@ const seedMenu = [
     vegetarian: true,
     rating: 4.4,
     ratingCount: 40,
-    premium: false,
+    premium: true,
   },
   {
     name: "Choco Lava Cake",
@@ -1871,8 +1893,10 @@ if (process.argv.includes("--seed")) {
       await client.close();
       process.exit(1);
     });
-} else {
+} else if (!process.env.VERCEL) {
   app.listen(port, () => {
     console.log(`PizzaHub server listening on port ${port}`);
   });
 }
+
+export default app;
