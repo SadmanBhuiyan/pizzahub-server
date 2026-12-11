@@ -19,3 +19,6 @@ Thumbs.db
 # build output
 dist/
 build/
+
+# locally uploaded menu images
+/uploads

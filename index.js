@@ -3,6 +3,10 @@ import cors from "cors";
 import "dotenv/config";
 import { MongoClient, ObjectId } from "mongodb";
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import multer from "multer";
+import fs from "node:fs";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
 
 const app = express();
 const port = process.env.PORT || 8000;
@@ -48,6 +52,20 @@ const escapeRegex = (value) =>
   String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const publicItemFilter = { status: "approved", isAvailable: true };
+
+// Menu images are uploaded in memory, then sent to ImgBB in production.
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    if (file.mimetype.startsWith("image/")) return cb(null, true);
+    cb(new Error("Only image files can be uploaded"));
+  },
+});
+
+const uploadDir = path.join(process.cwd(), "uploads");
+fs.mkdirSync(uploadDir, { recursive: true });
+app.use("/uploads", express.static(uploadDir));
 
 async function requireAuth(req, res, next) {
   const token = (req.headers.authorization || "").replace("Bearer ", "");
@@ -171,6 +189,58 @@ app.get("/api/menu/:id", async (req, res) => {
   });
 });
 
+// ---------- Image uploads ----------
+
+app.post(
+  "/api/uploads",
+  requireAuth,
+  requireRole("vendor", "admin"),
+  upload.single("image"),
+  async (req, res) => {
+    if (!req.file) {
+      return res.status(400).json({ message: "Please choose an image to upload" });
+    }
+
+    const apiKey = process.env.IMGBB_API_KEY;
+
+    if (apiKey) {
+      const form = new FormData();
+      form.append("image", req.file.buffer.toString("base64"));
+      form.append("name", `pizzahub-${Date.now()}`);
+
+      const response = await fetch(
+        `https://api.imgbb.com/1/upload?key=${apiKey}`,
+        { method: "POST", body: form }
+      );
+      const data = await response.json();
+
+      if (!response.ok || !data.success) {
+        return res
+          .status(502)
+          .json({ message: "ImgBB could not store the image. Try again." });
+      }
+
+      return res.json({ url: data.data.url });
+    }
+
+    // Local development fallback when IMGBB_API_KEY is not set yet.
+    const extensions = {
+      "image/jpeg": "jpg",
+      "image/png": "png",
+      "image/webp": "webp",
+      "image/gif": "gif",
+    };
+    const extension = extensions[req.file.mimetype] || "jpg";
+    const filename = `${randomUUID()}.${extension}`;
+    fs.writeFileSync(path.join(uploadDir, filename), req.file.buffer);
+
+    const baseUrl =
+      process.env.SERVER_URL || `${req.protocol}://${req.get("host")}`;
+
+    res.json({ url: `${baseUrl}/uploads/${filename}` });
+  }
+);
+
 // ---------- Profile ----------
 
 app.get("/api/profile", requireAuth, async (req, res) => {
@@ -255,6 +325,11 @@ app.use((req, res) => {
 
 app.use((error, req, res, next) => {
   console.error(error);
+
+  if (error instanceof multer.MulterError) {
+    return res.status(400).json({ message: "Image must be 5MB or smaller" });
+  }
+
   res.status(500).json({ message: "Something went wrong on the server" });
 });
 
