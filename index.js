@@ -44,6 +44,11 @@ const parseId = (value) => {
   }
 };
 
+const escapeRegex = (value) =>
+  String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const publicItemFilter = { status: "approved", isAvailable: true };
+
 async function requireAuth(req, res, next) {
   const token = (req.headers.authorization || "").replace("Bearer ", "");
 
@@ -83,6 +88,87 @@ const requireRole = (...roles) => (req, res, next) => {
 
 app.get("/", (req, res) => {
   res.json({ message: "PizzaHub API is running", status: "ok" });
+});
+
+// ---------- Public menu ----------
+
+app.get("/api/menu", async (req, res) => {
+  const { search, category, sort, limit } = req.query;
+  const query = { ...publicItemFilter };
+
+  if (search) {
+    const pattern = new RegExp(escapeRegex(search), "i");
+    query.$or = [
+      { name: pattern },
+      { description: pattern },
+      { vendorName: pattern },
+    ];
+  }
+
+  if (category && category !== "All") {
+    query.category = category;
+  }
+
+  const sorts = {
+    popular: { isFeatured: -1, rating: -1 },
+    newest: { createdAt: -1 },
+    "price-low": { price: 1 },
+    "price-high": { price: -1 },
+  };
+
+  const items = await menuItems
+    .find(query)
+    .sort(sorts[sort] || sorts.popular)
+    .limit(Math.min(Number(limit) || 50, 100))
+    .toArray();
+
+  res.json({ items: items.map(withId), total: items.length });
+});
+
+app.get("/api/menu/featured", async (req, res) => {
+  const limit = Math.min(Number(req.query.limit) || 6, 12);
+  const items = await menuItems
+    .find({ ...publicItemFilter, isFeatured: true })
+    .sort({ rating: -1 })
+    .limit(limit)
+    .toArray();
+
+  res.json({ items: items.map(withId) });
+});
+
+app.get("/api/menu/:id", async (req, res) => {
+  const id = parseId(req.params.id);
+
+  if (!id) {
+    return res.status(400).json({ message: "Invalid menu item id" });
+  }
+
+  const item = await menuItems.findOne({ _id: id });
+
+  if (!item) {
+    return res.status(404).json({ message: "Menu item not found" });
+  }
+
+  if (item.status !== "approved" || !item.isAvailable) {
+    return res.status(404).json({
+      message: "This pizza is not available right now",
+    });
+  }
+
+  const vendorId = parseId(item.vendorId);
+  const vendor = vendorId ? await users.findOne({ _id: vendorId }) : null;
+
+  res.json({
+    item: withId(item),
+    vendor: vendor
+      ? {
+          id: vendor._id.toString(),
+          name: vendor.businessName || vendor.name,
+          email: vendor.email,
+          isPremium: vendor.subscriptionPlan === "premium",
+        }
+      : null,
+  });
 });
 
 app.use((req, res) => {
