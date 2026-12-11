@@ -92,10 +92,10 @@ stripe listen --forward-to localhost:8000/api/payments/webhook
 
 ## Links
 
-- Live API: `https://pizzahub-server.vercel.app`
-- Live client: `https://pizzahub-client.vercel.app`
-- Client repo: `https://github.com/tigermursa/pizzahub-client`
-- Server repo: `https://github.com/tigermursa/pizzahub-server`
+- Live API: _add the deployed server URL here_
+- Live client: _add the deployed client URL here_
+- Client repo: _add the GitHub repository URL here_
+- Server repo: _add the GitHub repository URL here_
 
 ## API overview
 
