@@ -70,6 +70,14 @@ const menuItems = db.collection("menuItems");
 const orders = db.collection("orders");
 const transactions = db.collection("transactions");
 
+// One Stripe Checkout Session can only ever create one transaction record.
+await transactions
+  .createIndex(
+    { stripeSessionId: 1 },
+    { unique: true, partialFilterExpression: { stripeSessionId: { $type: "string" } } }
+  )
+  .catch((error) => console.warn("Transaction index skipped:", error.message));
+
 const jwks = createRemoteJWKSet(
   new URL(`${process.env.BETTER_AUTH_URL}/api/auth/jwks`)
 );
@@ -1268,6 +1276,46 @@ app.get(
 // ---------- Payments / Premium subscription ----------
 
 const PREMIUM_MONTHLY_PRICE = 19.99;
+const STRIPE_INTEGRATION_IDENTIFIER = "ph0011";
+
+// Stripe retries webhooks, so each payment is written once and never duplicated.
+async function recordTransaction(user, details = {}) {
+  if (!details.amount) return null;
+
+  const filter = details.stripeSessionId
+    ? { stripeSessionId: details.stripeSessionId }
+    : details.reference
+      ? { reference: details.reference }
+      : null;
+
+  if (!filter) return null;
+
+  const transaction = {
+    vendorId: user._id.toString(),
+    userId: user._id.toString(),
+    userName: user.name,
+    userEmail: user.email,
+    type: "subscription",
+    plan: "premium",
+    amount: Number(details.amount),
+    currency: details.currency || "usd",
+    status: details.status || "paid",
+    reference:
+      details.reference ||
+      (details.stripeSessionId ? `session:${details.stripeSessionId}` : null),
+    stripeSessionId: details.stripeSessionId || null,
+    stripeSubscriptionId: details.stripeSubscriptionId || null,
+    createdAt: new Date(),
+  };
+
+  await transactions.updateOne(
+    filter,
+    { $setOnInsert: transaction },
+    { upsert: true }
+  );
+
+  return transaction;
+}
 
 async function activatePremium(userId, details = {}) {
   const id = parseId(userId);
@@ -1301,27 +1349,44 @@ async function activatePremium(userId, details = {}) {
     { $set: { isFeatured: true, updatedAt: new Date() } }
   );
 
-  if (details.amount) {
-    const alreadyRecorded = details.reference
-      ? await transactions.findOne({ reference: details.reference })
-      : null;
+  await recordTransaction(user, details);
+}
 
-    if (!alreadyRecorded) {
-      await transactions.insertOne({
-        userId,
-        userName: user.name,
-        userEmail: user.email,
-        type: "subscription",
-        plan: "premium",
-        amount: Number(details.amount),
-        currency: "usd",
-        status: "paid",
-        reference: details.reference,
-        stripeSubscriptionId: details.stripeSubscriptionId || null,
-        createdAt: new Date(),
-      });
+// Build the Checkout line item. A Stripe Price or Product can be configured in
+// the dashboard, otherwise PizzaHub creates the recurring price inline.
+async function premiumLineItem() {
+  const priceId =
+    process.env.STRIPE_PREMIUM_PRICE_ID || process.env.STRIPE_PREMIUM_PRODUCT_ID;
+
+  if (priceId && priceId.startsWith("price_")) {
+    return { price: priceId, quantity: 1 };
+  }
+
+  if (priceId && priceId.startsWith("prod_")) {
+    const product = await stripe.products.retrieve(priceId);
+    const defaultPrice =
+      typeof product.default_price === "string"
+        ? product.default_price
+        : product.default_price?.id;
+
+    if (defaultPrice) {
+      return { price: defaultPrice, quantity: 1 };
     }
   }
+
+  return {
+    quantity: 1,
+    price_data: {
+      currency: "usd",
+      unit_amount: Math.round(PREMIUM_MONTHLY_PRICE * 100),
+      recurring: { interval: "month" },
+      product_data: {
+        name: "PizzaHub Premium",
+        description:
+          "Unlimited menu items, a premium badge and homepage featuring.",
+      },
+    },
+  };
 }
 
 async function handleStripeEvent(event) {
@@ -1333,9 +1398,21 @@ async function handleStripeEvent(event) {
     const userId = session.metadata?.userId;
     if (!userId) return;
 
+    const subscriptionId =
+      typeof session.subscription === "string"
+        ? session.subscription
+        : session.subscription?.id;
+    const customerId =
+      typeof session.customer === "string"
+        ? session.customer
+        : session.customer?.id;
+
     await activatePremium(userId, {
-      stripeCustomerId: session.customer,
-      stripeSubscriptionId: session.subscription,
+      stripeCustomerId: customerId,
+      stripeSubscriptionId: subscriptionId,
+      stripeSessionId: session.id,
+      amount: Number(session.amount_total || 0) / 100,
+      currency: session.currency || "usd",
     });
     return;
   }
@@ -1347,6 +1424,10 @@ async function handleStripeEvent(event) {
       typeof subscription === "string" ? subscription : subscription?.id;
 
     if (!subscriptionId) return;
+
+    // The first invoice is already saved from the Checkout Session payment.
+    const isFirstInvoice = invoice.billing_reason === "subscription_create";
+    const amount = isFirstInvoice ? 0 : Number(invoice.amount_paid || 0) / 100;
 
     const user = await users.findOne({
       stripeSubscriptionId: subscriptionId,
@@ -1364,7 +1445,8 @@ async function handleStripeEvent(event) {
 
       await activatePremium(fallbackUser._id.toString(), {
         stripeSubscriptionId: subscriptionId,
-        amount: Number(invoice.amount_paid || 0) / 100,
+        amount,
+        currency: invoice.currency || "usd",
         reference: `invoice:${invoice.id}`,
       });
       return;
@@ -1372,7 +1454,8 @@ async function handleStripeEvent(event) {
 
     await activatePremium(user._id.toString(), {
       stripeSubscriptionId: subscriptionId,
-      amount: Number(invoice.amount_paid || 0) / 100,
+      amount,
+      currency: invoice.currency || "usd",
       reference: `invoice:${invoice.id}`,
     });
     return;
@@ -1455,31 +1538,116 @@ app.post(
       );
     }
 
+    const lineItem = await premiumLineItem();
+
     const session = await stripe.checkout.sessions.create({
       mode: "subscription",
       customer: customerId,
-      line_items: [
-        {
-          quantity: 1,
-          price_data: {
-            currency: "usd",
-            unit_amount: Math.round(PREMIUM_MONTHLY_PRICE * 100),
-            recurring: { interval: "month" },
-            product_data: {
-              name: "PizzaHub Premium",
-              description:
-                "Unlimited menu items, a premium badge and homepage featuring.",
-            },
-          },
-        },
-      ],
+      integration_identifier: STRIPE_INTEGRATION_IDENTIFIER,
+      line_items: [lineItem],
       success_url: `${clientUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${clientUrl}/payment/cancel`,
-      metadata: { userId, plan: "premium" },
+      metadata: {
+        userId,
+        plan: "premium",
+        integration_identifier: STRIPE_INTEGRATION_IDENTIFIER,
+      },
       subscription_data: { metadata: { userId, plan: "premium" } },
     });
 
     res.json({ url: session.url, sessionId: session.id });
+  }
+);
+
+// The success page calls this with the Checkout Session id. The session is
+// re-fetched from Stripe with the secret key, so a copied success URL alone
+// can never unlock Premium.
+app.post(
+  "/api/payments/checkout-verify",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    if (!stripe) {
+      return res.status(503).json({
+        message: "Stripe is not configured yet. Add STRIPE_SECRET_KEY to the server .env file.",
+      });
+    }
+
+    const sessionId = String(req.body.sessionId || "").trim();
+
+    if (!sessionId) {
+      return res.status(400).json({ message: "Session ID is required" });
+    }
+
+    let session;
+
+    try {
+      session = await stripe.checkout.sessions.retrieve(sessionId);
+    } catch {
+      return res
+        .status(400)
+        .json({ message: "This checkout session is invalid or has expired" });
+    }
+
+    if (session.metadata?.userId !== req.user._id.toString()) {
+      return res.status(403).json({
+        message: "This payment does not belong to your vendor account",
+      });
+    }
+
+    const customerId =
+      typeof session.customer === "string"
+        ? session.customer
+        : session.customer?.id;
+    const subscriptionId =
+      typeof session.subscription === "string"
+        ? session.subscription
+        : session.subscription?.id;
+    const paymentIntent =
+      typeof session.payment_intent === "string"
+        ? session.payment_intent
+        : session.payment_intent?.id || null;
+
+    const payment = {
+      sessionId: session.id,
+      status: session.status,
+      payment_status: session.payment_status,
+      customer_email:
+        session.customer_details?.email ||
+        session.customer_email ||
+        req.user.email,
+      metadata: session.metadata || {},
+      payment_intent: paymentIntent,
+      amount: Number(session.amount_total || 0) / 100,
+      currency: session.currency || "usd",
+    };
+
+    if (session.status !== "complete" || session.payment_status !== "paid") {
+      return res.json({
+        success: false,
+        message: "Payment is not complete yet. Finish the Stripe checkout first.",
+        ...payment,
+        plan: req.user.subscriptionPlan || "free",
+      });
+    }
+
+    await activatePremium(req.user._id.toString(), {
+      stripeCustomerId: customerId,
+      stripeSubscriptionId: subscriptionId,
+      stripeSessionId: session.id,
+      amount: payment.amount,
+      currency: payment.currency,
+    });
+
+    const user = await users.findOne({ _id: req.user._id });
+
+    res.json({
+      success: true,
+      message: "Payment verified. Premium is active.",
+      ...payment,
+      plan: user.subscriptionPlan || "free",
+      expiresAt: user.subscriptionExpiresAt || null,
+    });
   }
 );
 
