@@ -7,10 +7,16 @@ import multer from "multer";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import Stripe from "stripe";
 
 const app = express();
 const port = process.env.PORT || 8000;
 const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
+
+const stripe = process.env.STRIPE_SECRET_KEY
+  ? new Stripe(process.env.STRIPE_SECRET_KEY)
+  : null;
+const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
 
 app.use(
   cors({
@@ -18,6 +24,40 @@ app.use(
     credentials: true,
   })
 );
+
+// Stripe needs the raw request body, so this route must come before express.json().
+app.post(
+  "/api/payments/webhook",
+  express.raw({ type: "application/json" }),
+  async (req, res) => {
+    if (!stripe || !stripeWebhookSecret) {
+      return res
+        .status(503)
+        .json({ message: "Stripe webhook is not configured yet" });
+    }
+
+    let event;
+
+    try {
+      event = stripe.webhooks.constructEvent(
+        req.body,
+        req.headers["stripe-signature"],
+        stripeWebhookSecret
+      );
+    } catch {
+      return res.status(400).json({ message: "Invalid Stripe signature" });
+    }
+
+    try {
+      await handleStripeEvent(event);
+      res.json({ received: true });
+    } catch (error) {
+      console.error("Stripe webhook error:", error);
+      res.status(500).json({ message: "Webhook handler failed" });
+    }
+  }
+);
+
 app.use(express.json({ limit: "2mb" }));
 
 const client = new MongoClient(process.env.MONGODB_URI);
@@ -1216,6 +1256,248 @@ app.get(
       .toArray();
 
     res.json({ transactions: list.map(withId) });
+  }
+);
+
+// ---------- Payments / Premium subscription ----------
+
+const PREMIUM_MONTHLY_PRICE = 19.99;
+
+async function activatePremium(userId, details = {}) {
+  const id = parseId(userId);
+  if (!id) return;
+
+  const user = await users.findOne({ _id: id });
+  if (!user) return;
+
+  const expiresAt = new Date();
+  expiresAt.setMonth(expiresAt.getMonth() + 1);
+
+  const updates = {
+    subscriptionPlan: "premium",
+    subscriptionExpiresAt: expiresAt,
+    updatedAt: new Date(),
+  };
+
+  if (details.stripeCustomerId) {
+    updates.stripeCustomerId = details.stripeCustomerId;
+  }
+
+  if (details.stripeSubscriptionId) {
+    updates.stripeSubscriptionId = details.stripeSubscriptionId;
+  }
+
+  await users.updateOne({ _id: id }, { $set: updates });
+
+  // Premium pizzas get the featured spot on the home page.
+  await menuItems.updateMany(
+    { vendorId: userId, status: "approved" },
+    { $set: { isFeatured: true, updatedAt: new Date() } }
+  );
+
+  if (details.amount) {
+    const alreadyRecorded = details.reference
+      ? await transactions.findOne({ reference: details.reference })
+      : null;
+
+    if (!alreadyRecorded) {
+      await transactions.insertOne({
+        userId,
+        userName: user.name,
+        userEmail: user.email,
+        type: "subscription",
+        plan: "premium",
+        amount: Number(details.amount),
+        currency: "usd",
+        status: "paid",
+        reference: details.reference,
+        stripeSubscriptionId: details.stripeSubscriptionId || null,
+        createdAt: new Date(),
+      });
+    }
+  }
+}
+
+async function handleStripeEvent(event) {
+  if (event.type === "checkout.session.completed") {
+    const session = event.data.object;
+
+    if (session.mode !== "subscription") return;
+
+    const userId = session.metadata?.userId;
+    if (!userId) return;
+
+    await activatePremium(userId, {
+      stripeCustomerId: session.customer,
+      stripeSubscriptionId: session.subscription,
+    });
+    return;
+  }
+
+  if (event.type === "invoice.paid") {
+    const invoice = event.data.object;
+    const subscription = invoice.parent?.subscription_details?.subscription;
+    const subscriptionId =
+      typeof subscription === "string" ? subscription : subscription?.id;
+
+    if (!subscriptionId) return;
+
+    const user = await users.findOne({
+      stripeSubscriptionId: subscriptionId,
+    });
+
+    if (!user) return;
+
+    await activatePremium(user._id.toString(), {
+      stripeSubscriptionId: subscriptionId,
+      amount: Number(invoice.amount_paid || 0) / 100,
+      reference: `invoice:${invoice.id}`,
+    });
+    return;
+  }
+
+  if (
+    event.type === "customer.subscription.updated" ||
+    event.type === "customer.subscription.deleted"
+  ) {
+    const subscription = event.data.object;
+    let userId = subscription.metadata?.userId;
+
+    if (!userId) {
+      const owner = await users.findOne({
+        stripeSubscriptionId: subscription.id,
+      });
+      userId = owner?._id?.toString();
+    }
+
+    const id = parseId(userId);
+    if (!id) return;
+
+    const active = ["active", "trialing"].includes(subscription.status);
+    const periodEnd =
+      subscription.current_period_end ||
+      subscription.items?.data?.[0]?.current_period_end;
+
+    await users.updateOne(
+      { _id: id },
+      {
+        $set: {
+          subscriptionPlan: active ? "premium" : "free",
+          subscriptionExpiresAt:
+            active && periodEnd ? new Date(periodEnd * 1000) : null,
+          stripeSubscriptionId: subscription.id,
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    await menuItems.updateMany(
+      { vendorId: userId },
+      { $set: { isFeatured: active, updatedAt: new Date() } }
+    );
+  }
+}
+
+app.post(
+  "/api/payments/checkout",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    if (!stripe) {
+      return res.status(503).json({
+        message:
+          "Stripe is not configured yet. Add STRIPE_SECRET_KEY to the server .env file.",
+      });
+    }
+
+    if (req.user.subscriptionPlan === "premium") {
+      return res
+        .status(400)
+        .json({ message: "Your vendor account is already on Premium" });
+    }
+
+    const userId = req.user._id.toString();
+    let customerId = req.user.stripeCustomerId;
+
+    if (!customerId) {
+      const customer = await stripe.customers.create({
+        email: req.user.email,
+        name: req.user.businessName || req.user.name,
+        metadata: { userId },
+      });
+      customerId = customer.id;
+
+      await users.updateOne(
+        { _id: req.user._id },
+        { $set: { stripeCustomerId: customerId } }
+      );
+    }
+
+    const session = await stripe.checkout.sessions.create({
+      mode: "subscription",
+      customer: customerId,
+      line_items: [
+        {
+          quantity: 1,
+          price_data: {
+            currency: "usd",
+            unit_amount: Math.round(PREMIUM_MONTHLY_PRICE * 100),
+            recurring: { interval: "month" },
+            product_data: {
+              name: "PizzaHub Premium",
+              description:
+                "Unlimited menu items, a premium badge and homepage featuring.",
+            },
+          },
+        },
+      ],
+      success_url: `${clientUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${clientUrl}/payment/cancel`,
+      metadata: { userId, plan: "premium" },
+      subscription_data: { metadata: { userId, plan: "premium" } },
+    });
+
+    res.json({ url: session.url, sessionId: session.id });
+  }
+);
+
+app.get(
+  "/api/payments/status",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    const { session_id: sessionId } = req.query;
+
+    if (!sessionId) {
+      return res.status(400).json({ message: "session_id is required" });
+    }
+
+    if (!stripe) {
+      return res
+        .status(503)
+        .json({ message: "Stripe is not configured yet" });
+    }
+
+    const session = await stripe.checkout.sessions.retrieve(String(sessionId));
+
+    if (session.metadata?.userId !== req.user._id.toString()) {
+      return res
+        .status(403)
+        .json({ message: "This payment session belongs to another vendor" });
+    }
+
+    const user = await users.findOne({ _id: req.user._id });
+
+    res.json({
+      status: session.status,
+      paymentStatus: session.payment_status,
+      plan: user.subscriptionPlan || "free",
+      expiresAt: user.subscriptionExpiresAt || null,
+      message:
+        user.subscriptionPlan === "premium"
+          ? "Premium is active. Unlimited menu items unlocked."
+          : "Payment received. Waiting for Stripe to confirm your subscription.",
+    });
   }
 );
 
