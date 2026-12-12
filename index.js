@@ -1304,6 +1304,8 @@ async function recordTransaction(user, details = {}) {
       details.reference ||
       (details.stripeSessionId ? `session:${details.stripeSessionId}` : null),
     stripeSessionId: details.stripeSessionId || null,
+    // Alias kept for the payment-collection shape shown in the helper guide.
+    sessionId: details.stripeSessionId || null,
     stripeSubscriptionId: details.stripeSubscriptionId || null,
     createdAt: new Date(),
   };
@@ -1522,27 +1524,17 @@ app.post(
     }
 
     const userId = req.user._id.toString();
-    let customerId = req.user.stripeCustomerId;
-
-    if (!customerId) {
-      const customer = await stripe.customers.create({
-        email: req.user.email,
-        name: req.user.businessName || req.user.name,
-        metadata: { userId },
-      });
-      customerId = customer.id;
-
-      await users.updateOne(
-        { _id: req.user._id },
-        { $set: { stripeCustomerId: customerId } }
-      );
-    }
+    const customerId = req.user.stripeCustomerId;
 
     const lineItem = await premiumLineItem();
 
+    // First checkout sends the email so Stripe can create the customer;
+    // later checkouts reuse the saved customer for renewals.
     const session = await stripe.checkout.sessions.create({
       mode: "subscription",
-      customer: customerId,
+      ...(customerId
+        ? { customer: customerId }
+        : { customer_email: req.user.email }),
       integration_identifier: STRIPE_INTEGRATION_IDENTIFIER,
       line_items: [lineItem],
       success_url: `${clientUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
