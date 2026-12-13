@@ -22,3 +22,5 @@ build/
 
 # locally uploaded menu images
 /uploads
+
+.vercel
