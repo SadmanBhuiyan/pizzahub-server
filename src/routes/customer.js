@@ -110,7 +110,7 @@ router.post(
 
       if (duplicate) {
         return res.status(400).json({
-          message: `You already have an active order for ${item.name} on this date`,
+          message: `You already have an active order for ${item.name} on this date. Pick another date or a different pizza.`,
         });
       }
 
