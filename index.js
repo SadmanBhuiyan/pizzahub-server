@@ -101,6 +101,15 @@ const escapeRegex = (value) =>
 
 const publicItemFilter = { status: "approved", isAvailable: true };
 
+// A menu item always has a primary image and can have a small gallery.
+const normalizeImages = (images, primary) => {
+  const extra = Array.isArray(images) ? images : [];
+  const urls = [primary, ...extra]
+    .map((entry) => String(entry || "").trim())
+    .filter(Boolean);
+  return [...new Set(urls)].slice(0, 5);
+};
+
 // Menu images are uploaded in memory, then sent to ImgBB in production.
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -159,7 +168,7 @@ app.get("/", (req, res) => {
 // ---------- Public menu ----------
 
 app.get("/api/menu", async (req, res) => {
-  const { search, category, sort, limit } = req.query;
+  const { search, category, location, sort, limit } = req.query;
   const query = { ...publicItemFilter };
 
   if (search) {
@@ -173,6 +182,10 @@ app.get("/api/menu", async (req, res) => {
 
   if (category && category !== "All") {
     query.category = category;
+  }
+
+  if (location && location !== "All") {
+    query.location = location;
   }
 
   const sorts = {
@@ -445,7 +458,9 @@ app.post(
       description,
       category,
       price,
+      location,
       image,
+      images,
       isVegetarian,
       ingredients,
     } = req.body;
@@ -464,6 +479,12 @@ app.post(
       return res.status(400).json({ message: "Please choose a valid category" });
     }
 
+    if (!location || String(location).trim().length < 2) {
+      return res
+        .status(400)
+        .json({ message: "Location (area or city) is required" });
+    }
+
     const numericPrice = Number(price);
 
     if (!Number.isFinite(numericPrice) || numericPrice < 1) {
@@ -474,13 +495,17 @@ app.post(
       return res.status(400).json({ message: "Please upload a menu image" });
     }
 
+    const gallery = normalizeImages(images, image);
+
     const now = new Date();
     const item = {
       name: String(name).trim(),
       description: String(description).trim(),
       category,
       price: numericPrice,
+      location: String(location).trim(),
       image: String(image),
+      images: gallery,
       vendorId,
       vendorName: req.user.businessName || req.user.name,
       isVegetarian: Boolean(isVegetarian),
@@ -525,8 +550,17 @@ app.patch(
       return res.status(404).json({ message: "Menu item not found" });
     }
 
-    const { name, description, category, price, image, isVegetarian, ingredients } =
-      req.body;
+    const {
+      name,
+      description,
+      category,
+      price,
+      location,
+      image,
+      images,
+      isVegetarian,
+      ingredients,
+    } = req.body;
     const updates = { updatedAt: new Date() };
 
     if (name !== undefined) {
@@ -552,6 +586,15 @@ app.patch(
       updates.category = category;
     }
 
+    if (location !== undefined) {
+      if (String(location).trim().length < 2) {
+        return res
+          .status(400)
+          .json({ message: "Location (area or city) is required" });
+      }
+      updates.location = String(location).trim();
+    }
+
     if (price !== undefined) {
       const numericPrice = Number(price);
       if (!Number.isFinite(numericPrice) || numericPrice < 1) {
@@ -562,6 +605,9 @@ app.patch(
 
     if (image !== undefined) {
       updates.image = String(image);
+      updates.images = normalizeImages(images, image);
+    } else if (images !== undefined) {
+      updates.images = normalizeImages(images, item.image);
     }
 
     if (isVegetarian !== undefined) {
@@ -856,6 +902,7 @@ app.get(
         totalOrders: list.length,
         pending: list.filter((order) => order.status === "pending").length,
         accepted: accepted.length,
+        rejected: list.filter((order) => order.status === "rejected").length,
         cancelled: list.filter((order) => order.status === "cancelled").length,
         totalSpent,
         wishlist: (req.user.wishlist || []).length,
@@ -1068,6 +1115,7 @@ app.get(
 
     res.json({
       stats: {
+        totalUsers: userList.length,
         customers: userList.filter((user) => user.role === "customer").length,
         vendors: userList.filter((user) => user.role === "vendor").length,
         admins: userList.filter((user) => user.role === "admin").length,
@@ -1077,6 +1125,12 @@ app.get(
         totalOrders: orderList.length,
         pendingOrders: orderList.filter((order) => order.status === "pending")
           .length,
+        acceptedOrders: acceptedOrders.length,
+        rejectedOrders: orderList.filter((order) => order.status === "rejected")
+          .length,
+        cancelledOrders: orderList.filter((order) => order.status === "cancelled")
+          .length,
+        totalTransactions: paidTransactions.length,
         orderRevenue: acceptedOrders.reduce(
           (sum, order) => sum + Number(order.totalPrice || 0),
           0
@@ -1706,6 +1760,7 @@ const seedMenu = [
       "San Marzano tomato, fior di latte mozzarella and fresh basil on a hand-tossed base.",
     category: "Classic Pizzas",
     price: 12.99,
+    location: "Dhanmondi, Dhaka",
     image:
       "https://images.unsplash.com/photo-1574071318508-1cdbab80d002?auto=format&fit=crop&w=900&q=80",
     vegetarian: true,
@@ -1719,6 +1774,7 @@ const seedMenu = [
       "Double pepperoni, aged mozzarella and a hot honey drizzle for a spicy finish.",
     category: "Meat Lovers",
     price: 15.99,
+    location: "Gulshan, Dhaka",
     image:
       "https://images.unsplash.com/photo-1628840042765-356cda07504e?auto=format&fit=crop&w=900&q=80",
     vegetarian: false,
@@ -1732,6 +1788,7 @@ const seedMenu = [
       "Roasted mushrooms, truffle cream, parmesan and thyme on a thin crispy base.",
     category: "Specialty / Gourmet Pizzas",
     price: 18.5,
+    location: "Banani, Dhaka",
     image:
       "https://images.unsplash.com/photo-1594007654729-407eedc4be65?auto=format&fit=crop&w=900&q=80",
     vegetarian: true,
@@ -1745,6 +1802,7 @@ const seedMenu = [
       "Bell peppers, olives, red onion, sweetcorn and cherry tomatoes over tomato sauce.",
     category: "Vegetarian Pizzas",
     price: 14.5,
+    location: "Dhanmondi, Dhaka",
     image:
       "https://images.unsplash.com/photo-1565299624946-b28f40a0ae38?auto=format&fit=crop&w=900&q=80",
     vegetarian: true,
@@ -1758,6 +1816,7 @@ const seedMenu = [
       "Grilled chicken, smoky barbecue sauce, red onion and a mozzarella blend.",
     category: "Specialty / Gourmet Pizzas",
     price: 17.25,
+    location: "Gulshan, Dhaka",
     image:
       "https://images.unsplash.com/photo-1565299507177-b0ac66763828?auto=format&fit=crop&w=900&q=80",
     vegetarian: false,
@@ -1771,6 +1830,7 @@ const seedMenu = [
       "Six soft dough knots brushed with garlic butter and finished with parmesan.",
     category: "Sides & Appetizers",
     price: 5.99,
+    location: "Banani, Dhaka",
     image:
       "https://images.unsplash.com/photo-1548369937-47519962c11a?auto=format&fit=crop&w=900&q=80",
     vegetarian: true,
@@ -1784,6 +1844,7 @@ const seedMenu = [
       "Mozzarella, gorgonzola, fontina and parmesan melted together with a honey drizzle.",
     category: "Classic Pizzas",
     price: 14,
+    location: "Dhanmondi, Dhaka",
     image:
       "https://images.unsplash.com/photo-1513104890138-7c749659a591?auto=format&fit=crop&w=900&q=80",
     vegetarian: true,
@@ -1797,6 +1858,7 @@ const seedMenu = [
       "Spicy salami, chilli flakes, mozzarella and tomato sauce for a fiery slice.",
     category: "Meat Lovers",
     price: 16.5,
+    location: "Gulshan, Dhaka",
     image:
       "https://images.unsplash.com/photo-1552539618-7eec9b4d1796?auto=format&fit=crop&w=900&q=80",
     vegetarian: false,
@@ -1810,6 +1872,7 @@ const seedMenu = [
       "Basil pesto, courgette ribbons, cherry tomatoes and toasted pine nuts.",
     category: "Vegetarian Pizzas",
     price: 13.75,
+    location: "Banani, Dhaka",
     image:
       "https://images.unsplash.com/photo-1571997478779-2adcbbe9ab2f?auto=format&fit=crop&w=900&q=80",
     vegetarian: true,
@@ -1823,6 +1886,7 @@ const seedMenu = [
       "Warm chocolate cake with a molten centre, served with a dusting of cocoa.",
     category: "Beverages & Desserts",
     price: 4.99,
+    location: "Mohammadpur, Dhaka",
     image:
       "https://images.unsplash.com/photo-1606313564200-e75d5e30476c?auto=format&fit=crop&w=900&q=80",
     vegetarian: true,
@@ -1835,6 +1899,7 @@ const seedMenu = [
     description: "A chilled 330ml can of classic cola to go with your pizza.",
     category: "Beverages & Desserts",
     price: 2.5,
+    location: "Mohammadpur, Dhaka",
     image:
       "https://images.unsplash.com/photo-1554866585-cd94860890b7?auto=format&fit=crop&w=900&q=80",
     vegetarian: true,
@@ -1848,6 +1913,7 @@ const seedMenu = [
       "Baked breadsticks topped with mozzarella and served with a tomato dip.",
     category: "Sides & Appetizers",
     price: 6.5,
+    location: "Mohammadpur, Dhaka",
     image:
       "https://images.unsplash.com/photo-1573140247632-f8fd74997d5c?auto=format&fit=crop&w=900&q=80",
     vegetarian: true,
@@ -1971,7 +2037,9 @@ async function seedDatabase() {
       description: entry.description,
       category: entry.category,
       price: entry.price,
+      location: entry.location,
       image: entry.image,
+      images: normalizeImages(entry.images, entry.image),
       vendorId: vendor._id.toString(),
       vendorName: vendor.businessName,
       isVegetarian: entry.vegetarian,
@@ -2034,12 +2102,6 @@ async function seedDatabase() {
   );
 
   console.log("Seed complete!");
-  console.log("------------------------------------------");
-  console.log("Admin    :", admin.email, "/", process.env.ADMIN_PASSWORD || "Admin@1234");
-  console.log("Vendor   :", premiumVendor.email, "/ Vendor@1234 (Premium)");
-  console.log("Vendor   :", freeVendor.email, "/ Vendor@1234 (Free)");
-  console.log("Customer :", customer.email, "/ Customer@1234");
-  console.log("------------------------------------------");
 }
 
 if (process.argv.includes("--seed")) {
