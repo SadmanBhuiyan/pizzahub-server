@@ -53,27 +53,9 @@ create the demo accounts, then run:
 npm run seed
 ```
 
-Default accounts created by the seed:
-
-| Role     | Email                 | Password       |
-| -------- | --------------------- | -------------- |
-| Admin    | admin@pizzahub.test   | Admin@1234     |
-| Vendor   | slice@pizzahub.test   | Vendor@1234    |
-| Vendor   | crust@pizzahub.test   | Vendor@1234    |
-| Customer | eater@pizzahub.test   | Customer@1234  |
-
 Change `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `.env` before seeding to use your
 own admin credentials. Seeding is disabled on Vercel and should be run locally.
 
-### Stripe webhook
-
-Register `POST /api/payments/webhook` in the Stripe dashboard (or with the
-Stripe CLI) and put the signing secret in `STRIPE_WEBHOOK_SECRET`. Premium is
-only activated after a verified `checkout.session.completed` event.
-
-```bash
-stripe listen --forward-to localhost:8000/api/payments/webhook
-```
 
 ## Environment variables
 
