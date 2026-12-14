@@ -120,8 +120,13 @@ const upload = multer({
   },
 });
 
-const uploadDir = path.join(process.cwd(), "uploads");
-fs.mkdirSync(uploadDir, { recursive: true });
+// Vercel's filesystem is read-only except for /tmp, so use that there.
+const uploadDir = path.join(process.env.VERCEL ? "/tmp" : process.cwd(), "uploads");
+try {
+  fs.mkdirSync(uploadDir, { recursive: true });
+} catch (error) {
+  console.warn("Could not create the upload directory:", error.message);
+}
 app.use("/uploads", express.static(uploadDir));
 
 async function requireAuth(req, res, next) {
